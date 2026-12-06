@@ -250,8 +250,20 @@ def extract_container_info(inst: Dict[str, Any], nic_name: str = "eth0") -> Dict
     config = inst.get("config", {}) or {}
     # expanded_devices includes profile-inherited settings + container overrides
     exp_devs = inst.get("expanded_devices") or inst.get("devices") or {}
-    nic = exp_devs.get(nic_name, {}) or {}
-    veth = config.get(f"volatile.{nic_name}.host_name", "")
+
+    resolved_nic = nic_name
+    nic = exp_devs.get(nic_name)
+    if not isinstance(nic, dict) or nic.get("type") != "nic":
+        # Fallback to first NIC device (supports non-eth0 names and Incus VMs)
+        nic = {}
+        for dev_name, dev_cfg in sorted(exp_devs.items()):
+            if isinstance(dev_cfg, dict) and dev_cfg.get("type") == "nic":
+                resolved_nic = dev_name
+                nic = dev_cfg
+                break
+
+    veth = config.get(f"volatile.{resolved_nic}.host_name", "")
+    instance_uuid = config.get("volatile.uuid", "")
 
     max_bps = parse_rate_bps(nic.get("limits.max"))
     eg_bps = parse_rate_bps(nic.get("limits.egress")) or max_bps
@@ -261,6 +273,8 @@ def extract_container_info(inst: Dict[str, Any], nic_name: str = "eth0") -> Dict
         "name": name,
         "status": status,
         "veth": veth,
+        "nic_name": resolved_nic,
+        "instance_uuid": instance_uuid,
         "plan_egress_bps": eg_bps,
         "plan_ingress_bps": ig_bps,
     }
@@ -399,8 +413,8 @@ class TcController:
         # 2. Container egress -> host veth ingress police (qdisc ffff:)
         if egress_bps and egress_bps > 0:
             rate_str = f"{int(egress_bps)}bit"
-            # 200ms burst matching Incus (40Mbit -> 1,000,000 bytes), floor 64KB
-            burst_bytes = max(int(round((egress_bps / 8.0) * 0.2)), 65536)
+            # 200ms burst matching Incus (40Mbit -> 1,000,000 bytes), clamped to [64KB, 4MB]
+            burst_bytes = min(max(int(round((egress_bps / 8.0) * 0.2)), 65536), 4_000_000)
             if not self._has_ingress_qdisc(veth):
                 subprocess.run(
                     ["tc", "qdisc", "add", "dev", veth, "handle", "ffff:", "ingress"],
@@ -506,8 +520,16 @@ class LimiterEngine:
                 data = json.load(f)
             if isinstance(data, dict) and isinstance(data.get("containers"), dict):
                 self.state = data
+                return
+            raise ValueError("unexpected state schema")
         except Exception as e:
-            self.logger.error("Failed to load state from %s: %s", path, e)
+            backup = f"{path}.corrupt.{int(time.time())}"
+            self.logger.error("Failed to load state from %s (%s); backing up to %s and starting fresh", path, e, backup)
+            try:
+                os.replace(path, backup)
+            except OSError:
+                pass
+            self.state = {"version": 1, "containers": {}}
 
     def save_state(self, path: str) -> None:
         parent = os.path.dirname(path)
@@ -515,11 +537,17 @@ class LimiterEngine:
             os.makedirs(parent, exist_ok=True)
         tmp = f"{path}.tmp.{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.state, f, indent=2, sort_keys=True)
+            json.dump(self.state, f, separators=(",", ":"), sort_keys=True)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
         os.replace(tmp, path)
 
-    def _new_entry(self, now: float) -> Dict[str, Any]:
+    def _new_entry(self, now: float, instance_uuid: str = "") -> Dict[str, Any]:
         return {
+            "instance_uuid": instance_uuid,
             "offense_count": 0,
             "level": 0,
             "episode_started_at": 0.0,
@@ -615,23 +643,75 @@ class LimiterEngine:
         now: float,
     ) -> None:
         name = info["name"]
-        if name in set(self.cfg.get("exclude_containers") or []):
-            return
-
         containers = self.state["containers"]
         entry = containers.get(name)
+
+        # If container is whitelisted in exclude_containers, release any active throttle and skip
+        if name in set(self.cfg.get("exclude_containers") or []):
+            if entry is not None and int(entry.get("level", 0)) > 0:
+                entry["level"] = 0
+                entry["episode_started_at"] = 0.0
+                entry["level_changed_at"] = 0.0
+                entry["recover_at"] = 0.0
+                entry["window_reset_at"] = now
+                entry["samples"] = []
+                self.logger.info("[%s] added to exclude_containers; restoring plan bandwidth", name)
+                if info["status"] == "Running" and info["veth"] and (info["plan_egress_bps"] or info["plan_ingress_bps"]):
+                    self._ensure_tc(name, info["veth"], info["plan_egress_bps"], info["plan_ingress_bps"], "excluded", force=True)
+            return
+
+        inst_uuid = info.get("instance_uuid", "")
         if entry is None:
-            entry = self._new_entry(now)
+            entry = self._new_entry(now, instance_uuid=inst_uuid)
             containers[name] = entry
+        else:
+            prev_uuid = entry.get("instance_uuid", "")
+            if prev_uuid and inst_uuid and prev_uuid != inst_uuid:
+                self.logger.info(
+                    "[%s] instance UUID changed (%s -> %s); container was deleted & recreated, resetting state",
+                    name, prev_uuid[:8], inst_uuid[:8],
+                )
+                entry = self._new_entry(now, instance_uuid=inst_uuid)
+                containers[name] = entry
+            elif inst_uuid and not prev_uuid:
+                entry["instance_uuid"] = inst_uuid
 
         entry["last_seen_ts"] = now
         entry["status"] = info["status"]
 
         plan_eg = info["plan_egress_bps"]
         plan_ig = info["plan_ingress_bps"]
+        had_plan = (entry["plan_egress_bps"] is not None) or (entry["plan_ingress_bps"] is not None)
         plan_changed = (plan_eg != entry["plan_egress_bps"]) or (plan_ig != entry["plan_ingress_bps"])
         entry["plan_egress_bps"] = plan_eg
         entry["plan_ingress_bps"] = plan_ig
+
+        # If admin modified the container's plan bandwidth, reset sliding window so traffic
+        # under the old plan (e.g. 100Mbit) does not immediately trigger under a downgraded plan (40Mbit)
+        if plan_changed and had_plan:
+            self.logger.info(
+                "[%s] plan bandwidth changed -> eg=%s ig=%s; resetting measurement window",
+                name, format_rate_mbit(plan_eg), format_rate_mbit(plan_ig),
+            )
+            entry["window_reset_at"] = now
+            entry["samples"] = []
+            if entry["level"] > 0:
+                entry["level_changed_at"] = now
+
+        # If admin removed all bandwidth limits (now unlimited), clear any active throttle state
+        if not plan_eg and not plan_ig:
+            if entry["level"] > 0:
+                self.logger.info("[%s] plan limits removed (unlimited); clearing active throttle state", name)
+                entry["level"] = 0
+                entry["episode_started_at"] = 0.0
+                entry["level_changed_at"] = 0.0
+                entry["recover_at"] = 0.0
+                entry["window_reset_at"] = now
+                entry["samples"] = []
+            entry["active_egress_bps"] = None
+            entry["active_ingress_bps"] = None
+            entry["veth"] = info["veth"] or ""
+            return
 
         # Check strike decay when cleanly unthrottled for strike_reset_hours
         strike_reset_hours = float(self.cfg.get("strike_reset_hours", 168))
@@ -667,19 +747,16 @@ class LimiterEngine:
             if info["status"] == "Running" and info["veth"]:
                 self._ensure_tc(name, info["veth"], plan_eg, plan_ig, "throttle expired", force=True)
 
-        # If not running or no counters / no configured plan limit, stop here
+        # If not running or no counters available, stop here (preserve offense_count & recover_at)
         if info["status"] != "Running" or not info["veth"] or counters is None:
             entry["veth"] = info["veth"] or ""
-            return
-
-        if not plan_eg and not plan_ig:
             return
 
         veth = info["veth"]
         cur_eg_bytes, cur_ig_bytes = counters
         veth_changed = (entry["veth"] != veth)
 
-        # Record traffic delta sample
+        # Record traffic delta sample (compact rounded values to keep state.json small)
         if (
             not veth_changed
             and entry["last_sample_ts"] > 0
@@ -693,7 +770,7 @@ class LimiterEngine:
                 d_eg = cur_eg_bytes - entry["last_rx_bytes"]
                 d_ig = cur_ig_bytes - entry["last_tx_bytes"]
                 if d_eg >= 0 and d_ig >= 0:
-                    entry["samples"].append([now, dt, float(d_eg), float(d_ig)])
+                    entry["samples"].append([round(now, 2), round(dt, 2), int(d_eg), int(d_ig)])
                     self._prune_samples(entry, now)
             else:
                 # Daemon was offline for >10 min; start fresh measurement window
@@ -708,7 +785,7 @@ class LimiterEngine:
                     dt = now - entry["last_sample_ts"]
                     max_plausible = max(plan_eg or 0, plan_ig or 0, 100_000_000) / 8.0 * dt * 2.0
                     if cur_eg_bytes <= max_plausible and cur_ig_bytes <= max_plausible:
-                        entry["samples"].append([now, dt, float(cur_eg_bytes), float(cur_ig_bytes)])
+                        entry["samples"].append([round(now, 2), round(dt, 2), int(cur_eg_bytes), int(cur_ig_bytes)])
                         self._prune_samples(entry, now)
 
         entry["veth"] = veth
@@ -947,6 +1024,7 @@ def cmd_status(cfg: Dict[str, Any], as_json: bool = False) -> int:
     engine.load_state(cfg["state_path"])
     now = time.time()
 
+    excluded = set(cfg.get("exclude_containers") or [])
     instances = query_incus_instances(cfg)
     rows = []
     for inst in sorted(instances, key=lambda x: x.get("name", "")):
@@ -957,6 +1035,8 @@ def cmd_status(cfg: Dict[str, Any], as_json: bool = False) -> int:
         offenses = int(entry.get("offense_count", 0))
         recover_at = float(entry.get("recover_at", 0.0))
         live_eg, live_ig = tc.get_current_rates(info["veth"]) if info["status"] == "Running" else (None, None)
+        is_excluded = name in excluded
+        is_unlimited = (info["plan_egress_bps"] is None and info["plan_ingress_bps"] is None)
 
         min_bps = int(round(float(cfg["min_rate_mbit"]) * 1e6))
         halve = float(cfg.get("halve_factor", 0.5))
@@ -980,6 +1060,8 @@ def cmd_status(cfg: Dict[str, Any], as_json: bool = False) -> int:
             "name": name,
             "status": info["status"],
             "veth": info["veth"],
+            "excluded": is_excluded,
+            "unlimited": is_unlimited,
             "plan": f"{format_rate_mbit(info['plan_egress_bps'])}/{format_rate_mbit(info['plan_ingress_bps'])}",
             "live_tc": f"{format_rate_mbit(live_eg)}/{format_rate_mbit(live_ig)}",
             "cur_1m_mbit": f"{eg_cur_mbit:.1f}/{ig_cur_mbit:.1f}",
@@ -1005,17 +1087,28 @@ def cmd_status(cfg: Dict[str, Any], as_json: bool = False) -> int:
         f"step={int(cfg['stepdown_window_sec']//60)}m@{int(get_util_threshold(cfg, 1)*100)}%, "
         f"floor={cfg['min_rate_mbit']}Mbit)"
     )
-    hdr = f"{'CONTAINER':18s} {'PLAN(E/I)':15s} {'LIVE_TC(E/I)':15s} {'1m_Mbps(E/I)':13s} {'LVL':4s} {'STRK':4s} {'WIN_TRAFFIC (MAX/THRESH)':26s} {'UTIL%':6s} {'RECOVER_IN':10s}"
+    hdr = f"{'CONTAINER':18s} {'PLAN(E/I)':15s} {'LIVE_TC(E/I)':15s} {'1m_Mbps(E/I)':13s} {'LVL':5s} {'STRK':4s} {'WIN_TRAFFIC (MAX/THRESH)':26s} {'UTIL%':6s} {'RECOVER_IN':10s}"
     print(hdr)
     print("-" * len(hdr))
     for r in rows:
-        lvl_s = "OK" if r["level"] == 0 else f"L{r['level']}"
-        win_s = f"{r['window_min']}m:{format_bytes_human(max(r['eg_bytes'], r['ig_bytes']))}/{format_bytes_human(r['thresh_bytes'])}"
-        cov_note = "" if r["covered_sec"] >= r["window_min"] * 60 - 20 else f"({r['covered_sec']//60}m)"
+        if r["excluded"]:
+            lvl_s = "EXCL"
+        elif r["unlimited"]:
+            lvl_s = "UNLM"
+        elif r["status"] != "Running":
+            lvl_s = "STOP" if r["level"] == 0 else f"L{r['level']}*"
+        else:
+            lvl_s = "OK" if r["level"] == 0 else f"L{r['level']}"
+        if r["unlimited"] or r["excluded"]:
+            win_s = "-"
+            cov_note = ""
+        else:
+            win_s = f"{r['window_min']}m:{format_bytes_human(max(r['eg_bytes'], r['ig_bytes']))}/{format_bytes_human(r['thresh_bytes'])}"
+            cov_note = "" if r["covered_sec"] >= r["window_min"] * 60 - 20 else f"({r['covered_sec']//60}m)"
         rec_s = format_duration(r["recover_in_sec"]) if r["recover_in_sec"] > 0 else "-"
         print(
             f"{r['name']:18s} {r['plan']:15s} {r['live_tc']:15s} {r['cur_1m_mbit']:13s} "
-            f"{lvl_s:4s} {r['offenses']:<4d} {(win_s + cov_note):26s} {r['max_util_pct']:5.1f}% {rec_s:10s}"
+            f"{lvl_s:5s} {r['offenses']:<4d} {(win_s + cov_note):26s} {r['max_util_pct']:5.1f}% {rec_s:10s}"
         )
     return 0
 
@@ -1088,10 +1181,17 @@ def cmd_throttle(cfg: Dict[str, Any], name: str, level: int, hours: Optional[flo
     if not info:
         print(f"Container not found: {name}", file=sys.stderr)
         return 1
+    if not info["plan_egress_bps"] and not info["plan_ingress_bps"]:
+        print(f"Container {name} has no Incus bandwidth limit configured; cannot compute halved rate.", file=sys.stderr)
+        return 1
 
     with StateLock(state_path):
         engine.load_state(state_path)
-        entry = engine.state["containers"].setdefault(name, engine._new_entry(now))
+        entry = engine.state["containers"].setdefault(
+            name, engine._new_entry(now, instance_uuid=info.get("instance_uuid", ""))
+        )
+        if info.get("instance_uuid"):
+            entry["instance_uuid"] = info["instance_uuid"]
         entry["plan_egress_bps"] = info["plan_egress_bps"]
         entry["plan_ingress_bps"] = info["plan_ingress_bps"]
         entry["veth"] = info["veth"]
@@ -1272,7 +1372,164 @@ def run_selftest() -> int:
     eng.process_container(info, (eg_bytes, ig_bytes), t)
     assert e["offense_count"] == 0
 
-    print("ALL SELFTESTS PASSED!")
+    # 12) New container lifecycle: created Stopped -> started 20m later -> must NOT trigger prematurely
+    c_new = {
+        "name": "c-new",
+        "status": "Stopped",
+        "veth": "",
+        "instance_uuid": "uuid-aaa",
+        "plan_egress_bps": 40_000_000,
+        "plan_ingress_bps": 40_000_000,
+    }
+    eng.process_container(c_new, None, t)
+    assert eng.state["containers"]["c-new"]["level"] == 0
+    t += 1200.0
+    c_new["status"] = "Running"
+    c_new["veth"] = "veth-new1"
+    eng.process_container(c_new, (1000, 1000), t)
+    t += 15.0
+    eng.process_container(c_new, (75_000_000, 75_000_000), t)
+    assert eng.state["containers"]["c-new"]["level"] == 0
+
+    # 13) Stop & restart while throttled -> preserves penalty & re-applies tc on boot;
+    #     recover_at expiring while Stopped -> recovers cleanly on next boot
+    c_stop = dict(c_new, name="c-stop", veth="veth-s1", instance_uuid="uuid-stop1")
+    e_s_rx = 0
+    eng.process_container(c_stop, (0, 0), t)
+    for _ in range(65):
+        t += 15.0
+        e_s_rx += int(35_000_000 / 8.0 * 15.0)
+        eng.process_container(c_stop, (e_s_rx, 0), t)
+        if eng.state["containers"]["c-stop"]["level"] == 1:
+            break
+    assert eng.state["containers"]["c-stop"]["level"] == 1
+    assert ftc.applied["veth-s1"] == (20_000_000, 20_000_000)
+    # Stop container for 10m
+    c_stop["status"] = "Stopped"
+    c_stop["veth"] = ""
+    t += 600.0
+    eng.process_container(c_stop, None, t)
+    assert eng.state["containers"]["c-stop"]["level"] == 1
+    # Restart before recovery -> new veth resets tc to 40M -> daemon MUST re-throttle to 20M!
+    c_stop["status"] = "Running"
+    c_stop["veth"] = "veth-s2"
+    ftc.applied["veth-s2"] = (40_000_000, 40_000_000)
+    t += 15.0
+    eng.process_container(c_stop, (0, 0), t)
+    assert ftc.applied["veth-s2"] == (20_000_000, 20_000_000)
+    # Stop until after recovery expires
+    c_stop["status"] = "Stopped"
+    c_stop["veth"] = ""
+    t = eng.state["containers"]["c-stop"]["recover_at"] + 60.0
+    eng.process_container(c_stop, None, t)
+    assert eng.state["containers"]["c-stop"]["level"] == 0
+
+    # 14) Delete & recreate container with SAME name (new volatile.uuid) -> clean slate!
+    c_re = {
+        "name": "c-recreate",
+        "status": "Running",
+        "veth": "veth-r1",
+        "instance_uuid": "uuid-old-111",
+        "plan_egress_bps": 40_000_000,
+        "plan_ingress_bps": 40_000_000,
+    }
+    eng.process_container(c_re, (0, 0), t)
+    eng.state["containers"]["c-recreate"]["level"] = 2
+    eng.state["containers"]["c-recreate"]["offense_count"] = 3
+    eng.state["containers"]["c-recreate"]["recover_at"] = t + 12 * 3600
+    c_re_new = dict(c_re, veth="veth-r2", instance_uuid="uuid-brandnew-222")
+    t += 15.0
+    eng.process_container(c_re_new, (0, 0), t)
+    assert eng.state["containers"]["c-recreate"]["level"] == 0
+    assert eng.state["containers"]["c-recreate"]["offense_count"] == 0
+    assert eng.state["containers"]["c-recreate"]["instance_uuid"] == "uuid-brandnew-222"
+
+    # 15) Plan downgrade (100M -> 40M) after 12m @ 60M -> window resets, NO false immediate throttle!
+    c_plan = {
+        "name": "c-plan",
+        "status": "Running",
+        "veth": "veth-p1",
+        "instance_uuid": "uuid-plan",
+        "plan_egress_bps": 100_000_000,
+        "plan_ingress_bps": 100_000_000,
+    }
+    eng.process_container(c_plan, (0, 0), t)
+    p_rx = 0
+    for _ in range(48):  # 12 min @ 60Mbit (60% of 100M)
+        t += 15.0
+        p_rx += int(60_000_000 / 8.0 * 15.0)
+        eng.process_container(c_plan, (p_rx, 0), t)
+    assert eng.state["containers"]["c-plan"]["level"] == 0
+    c_plan["plan_egress_bps"] = 40_000_000
+    c_plan["plan_ingress_bps"] = 40_000_000
+    t += 15.0
+    p_rx += int(20_000_000 / 8.0 * 15.0)
+    eng.process_container(c_plan, (p_rx, 0), t)
+    assert eng.state["containers"]["c-plan"]["level"] == 0
+
+    # 16) Plan upgrade while throttled (40M@L1=20M -> 60M -> live tc immediately becomes 30M)
+    eng.state["containers"]["c-plan"]["level"] = 1
+    eng.state["containers"]["c-plan"]["recover_at"] = t + 3600
+    c_plan["plan_egress_bps"] = 60_000_000
+    c_plan["plan_ingress_bps"] = 60_000_000
+    t += 15.0
+    eng.process_container(c_plan, (p_rx, 0), t)
+    assert ftc.applied["veth-p1"] == (30_000_000, 30_000_000)
+
+    # 17) Plan removed (unlimited) while throttled -> clears level cleanly
+    c_plan["plan_egress_bps"] = None
+    c_plan["plan_ingress_bps"] = None
+    t += 15.0
+    eng.process_container(c_plan, (p_rx, 0), t)
+    assert eng.state["containers"]["c-plan"]["level"] == 0
+
+    # 18) Adding throttled container to exclude_containers -> restores plan tc & clears level
+    c_ex = {
+        "name": "c-excl",
+        "status": "Running",
+        "veth": "veth-ex1",
+        "instance_uuid": "uuid-ex",
+        "plan_egress_bps": 40_000_000,
+        "plan_ingress_bps": 40_000_000,
+    }
+    eng.process_container(c_ex, (0, 0), t)
+    eng.state["containers"]["c-excl"]["level"] = 1
+    eng.state["containers"]["c-excl"]["recover_at"] = t + 3600
+    ftc.applied["veth-ex1"] = (20_000_000, 20_000_000)
+    eng.cfg["exclude_containers"] = ["c-excl"]
+    t += 15.0
+    eng.process_container(c_ex, (0, 0), t)
+    assert eng.state["containers"]["c-excl"]["level"] == 0
+    assert ftc.applied["veth-ex1"] == (40_000_000, 40_000_000)
+
+    # 19) Deleted container pruning after prune_missing_days
+    eng.prune_missing(seen_names={"u-test"}, now=t + 15 * 86400)
+    assert "c-recreate" not in eng.state["containers"]
+    assert "u-test" in eng.state["containers"]
+
+    # 20) Non-eth0 NIC fallback (e.g. nic0 / Incus VM) & single-direction egress-only limit
+    vm_inst = {
+        "name": "vm-test",
+        "status": "Running",
+        "config": {"volatile.nic0.host_name": "tap123", "volatile.uuid": "uuid-vm1"},
+        "expanded_devices": {"nic0": {"type": "nic", "limits.egress": "50Mbit"}},
+    }
+    vm_info = extract_container_info(vm_inst, "eth0")
+    assert vm_info["veth"] == "tap123"
+    assert vm_info["plan_egress_bps"] == 50_000_000 and vm_info["plan_ingress_bps"] is None
+
+    # 21) Corrupted state.json self-healing backup
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        corrupt_path = os.path.join(td, "state.json")
+        with open(corrupt_path, "w", encoding="utf-8") as cf:
+            cf.write("{truncated-corrupt-json")
+        eng2 = LimiterEngine(cfg, ftc, logger)
+        eng2.load_state(corrupt_path)
+        assert eng2.state == {"version": 1, "containers": {}}
+        assert any(fn.startswith("state.json.corrupt.") for fn in os.listdir(td))
+
+    print("ALL 21 SELFTESTS PASSED!")
     return 0
 
 

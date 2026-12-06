@@ -1,6 +1,6 @@
 [Unit]
 Description=Incus Container Sliding-Window Bandwidth Limiter
-After=network-online.target incus.service
+After=network-online.target incus.service incus-startup.service
 Wants=network-online.target
 
 [Service]
@@ -8,6 +8,7 @@ Type=simple
 ExecStart=/usr/local/bin/incus-bw-limiter -c /etc/incus-bw-limiter/config.json daemon
 Restart=always
 RestartSec=5
+TimeoutStopSec=15
 User=root
 Group=root
 Nice=5
