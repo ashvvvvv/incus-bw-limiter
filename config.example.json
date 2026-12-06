@@ -1,0 +1,19 @@
+{
+  "poll_interval_sec": 15,
+  "initial_window_sec": 900,
+  "stepdown_window_sec": 1800,
+  "initial_utilization_threshold": 0.80,
+  "stepdown_utilization_threshold": 0.90,
+  "halve_factor": 0.5,
+  "min_rate_mbit": 2.0,
+  "penalty_hours": [3, 6, 12, 24],
+  "strike_reset_hours": 168,
+  "dry_run": false,
+  "incus_socket": "",
+  "nic_name": "eth0",
+  "exclude_containers": [],
+  "state_path": "/var/lib/incus-bw-limiter/state.json",
+  "log_path": "/var/log/incus-bw-limiter.log",
+  "tc_tolerance_ratio": 0.02,
+  "prune_missing_days": 14
+}
